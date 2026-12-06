@@ -11,10 +11,20 @@ import { FAMILIES, SportBadge } from "../sports";
 import { errorNotice, useSync } from "../sync";
 
 const ROWS_STEP = 50;
-const LINE = { weight: 3, opacity: 0.6 };
-const LINE_HIGHLIGHT = { weight: 5, opacity: 1 };
-const DOT = { radius: 4, weight: 1.5, opacity: 0.9, fillOpacity: 0.7 };
-const DOT_HIGHLIGHT = { radius: 7, weight: 2, opacity: 1, fillOpacity: 1 };
+
+/** Route and start-dot styles for a zoom level: thin lines and small dots when zoomed out,
+ * so dense areas stay readable, growing as you zoom in. The dot never gets too small to see. */
+function styles(zoom: number, highlight = false) {
+  const t = Math.min(1, Math.max(0, (zoom - 4) / 11)); // 0 at zoom 4 or less, 1 at zoom 15 or more
+  const weight = 1.5 + 2 * t;
+  const radius = 5 + 2 * t;
+  return highlight
+    ? { line: { weight: weight + 2, opacity: 1 }, dot: { radius: radius + 3, weight: 2, opacity: 1, fillOpacity: 1 } }
+    : { line: { weight, opacity: 0.6 }, dot: { radius, weight: 1.5, opacity: 0.9, fillOpacity: 0.85 } };
+}
+
+/** What an activity draws on the map: its route (when known) and a dot where it started. */
+type Marks = { line: L.Polyline | null; dot: L.CircleMarker };
 
 /** An activity with its decoded route (or its start point alone) and the area it covers. */
 type Placed = MapActivity & { points: [number, number][]; bounds: L.LatLngBounds };
@@ -43,11 +53,13 @@ export default function MapPage() {
   const [hovered, setHovered] = useState<number | null>(null);
 
   const container = useRef<HTMLDivElement>(null);
-  const layers = useRef(new Map<number, L.Path>());
+  const marks = useRef(new Map<number, Marks>());
   const mapRef = useRef<L.Map | null>(null);
   // Leaflet handlers are bound once: reach the latest values through refs.
   const navigateRef = useRef(navigate);
   navigateRef.current = navigate;
+  const hoveredRef = useRef(hovered);
+  hoveredRef.current = hovered;
   const initialView = useRef(parseView(params.get("at")));
 
   function update(changes: Record<string, string | null>) {
@@ -88,22 +100,36 @@ export default function MapPage() {
     // One canvas for every route: thousands of SVG paths would make panning sluggish.
     const renderer = L.canvas({ tolerance: 6 });
 
-    for (const a of items) {
-      const layer =
-        a.points.length > 1
-          ? L.polyline(a.points, { renderer, ...LINE, lineJoin: "round" })
-          : L.circleMarker(a.points[0], { renderer, ...DOT });
-      layer.bindTooltip(a.name || sportLabel(a.sport_type), { sticky: true });
-      layer.on("click", () => navigateRef.current(`/activities/${a.id}`));
-      layer.on("mouseover", () => setHovered(a.id));
-      layer.on("mouseout", () => setHovered((h) => (h === a.id ? null : h)));
-      layers.current.set(a.id, layer);
-    }
-
     const view = initialView.current;
     if (view) map.setView(view.center, view.zoom);
     else map.fitBounds(L.latLngBounds(items.flatMap((a) => a.points)), { padding: [24, 24] });
     initialView.current = null; // a rebuild after a sync keeps the view the user has now
+
+    const start = styles(map.getZoom());
+    for (const a of items) {
+      const line = a.points.length > 1 ? L.polyline(a.points, { renderer, ...start.line, lineJoin: "round" }) : null;
+      const dot = L.circleMarker(a.points[0], { renderer, ...start.dot });
+      for (const layer of line ? [line, dot] : [dot]) {
+        layer.bindTooltip(a.name || sportLabel(a.sport_type), { sticky: true });
+        layer.on("click", () => navigateRef.current(`/activities/${a.id}`));
+        layer.on("mouseover", () => setHovered(a.id));
+        layer.on("mouseout", () => setHovered((h) => (h === a.id ? null : h)));
+      }
+      marks.current.set(a.id, { line, dot });
+    }
+
+    // Sizes follow the zoom; the activity under the pointer keeps its emphasis.
+    const resize = () => {
+      const zoom = map.getZoom();
+      const normal = styles(zoom);
+      const strong = styles(zoom, true);
+      for (const [id, m] of marks.current) {
+        const s = id === hoveredRef.current ? strong : normal;
+        m.line?.setStyle(s.line);
+        m.dot.setStyle(s.dot);
+      }
+    };
+    map.on("zoomend", resize);
 
     const moved = () => {
       setViewBounds(map.getBounds());
@@ -122,7 +148,9 @@ export default function MapPage() {
       const colors = Object.fromEntries(FAMILIES.map((f) => [f, cssVar(element, `--sport-${f}`)]));
       for (const a of items) {
         const color = colors[a.sport_family];
-        layers.current.get(a.id)?.setStyle(a.points.length > 1 ? { color } : { color: surface, fillColor: color });
+        const m = marks.current.get(a.id);
+        m?.line?.setStyle({ color });
+        m?.dot.setStyle({ color: surface, fillColor: color });
       }
     };
     paint();
@@ -130,7 +158,7 @@ export default function MapPage() {
 
     return () => {
       media.removeEventListener("change", paint);
-      layers.current.clear();
+      marks.current.clear();
       mapRef.current = null;
       map.remove();
     };
@@ -140,24 +168,26 @@ export default function MapPage() {
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !items) return;
-    for (const a of items) {
-      const layer = layers.current.get(a.id);
-      if (!layer) continue;
-      if (!sport || a.sport_family === sport) layer.addTo(map);
-      else layer.remove();
-    }
+    // All routes first, then all dots: the canvas draws in that order, so dots stay on top.
+    const shown = (a: Placed) => !sport || a.sport_family === sport;
+    for (const a of items) marks.current.get(a.id)?.line?.remove();
+    for (const a of items) marks.current.get(a.id)?.dot.remove();
+    for (const a of items) if (shown(a)) marks.current.get(a.id)?.line?.addTo(map);
+    for (const a of items) if (shown(a)) marks.current.get(a.id)?.dot.addTo(map);
   }, [items, sport]);
 
   // Emphasize the activity under the pointer, in the table or on the map.
   useEffect(() => {
-    if (hovered === null) return;
-    const layer = layers.current.get(hovered);
-    if (!layer) return;
-    const isDot = layer instanceof L.CircleMarker;
-    layer.setStyle(isDot ? DOT_HIGHLIGHT : LINE_HIGHLIGHT);
-    layer.bringToFront();
+    const map = mapRef.current;
+    const m = hovered === null ? undefined : marks.current.get(hovered);
+    if (!map || !m) return;
+    const strong = styles(map.getZoom(), true);
+    m.line?.setStyle(strong.line).bringToFront();
+    m.dot.setStyle(strong.dot).bringToFront();
     return () => {
-      layer.setStyle(isDot ? DOT : LINE);
+      const normal = styles(map.getZoom());
+      m.line?.setStyle(normal.line);
+      m.dot.setStyle(normal.dot);
     };
   }, [hovered, items]);
 
@@ -204,8 +234,8 @@ export default function MapPage() {
             />
             {pending > 0 && (
               <p className="map-note muted">
-                Dots are activities whose route isn't loaded yet ({pending.toLocaleString("en")}). Routes fill in
-                after each sync, or when you open an activity.
+                {pending.toLocaleString("en")} {pending === 1 ? "activity shows" : "activities show"} only a start
+                dot: their route isn't loaded yet. Routes fill in after each sync, or when you open an activity.
               </p>
             )}
           </section>
